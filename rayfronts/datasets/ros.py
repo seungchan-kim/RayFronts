@@ -240,14 +240,11 @@ class Ros2Subscriber(PosedRgbdDataset):
 
       msgs = dict(zip(self._subs.keys(), msgs))
 
-      # Parse RGB
-      # bgra_img = image_to_numpy(msgs["rgb"]).astype("float") / 255
-      # bgr_img = bgra_img[..., :3]
-      # rgb_img = torch.tensor(bgr_img[..., (2,1,0)],
-      #                        dtype=torch.float).permute(2, 0, 1)
-      rgba_img = image_to_numpy(msgs["rgb"]).astype("float") / 255
-      rgb_img = rgba_img[..., :3]
-      rgb_img = torch.tensor(rgb_img, dtype=torch.float).permute(2,0,1)
+      image_msg = msgs["rgb"]
+      rgb_img = image_to_numpy(image_msg)[..., :3]
+      if image_msg.encoding in ("bgr8", "bgra8", "bgr16", "bgra16"):
+        rgb_img = rgb_img[..., ::-1]
+      rgb_img = torch.from_numpy(rgb_img.astype(np.float32) / 255).permute(2, 0, 1)
 
       # Parse Pose
       src_pose_4x4 = torch.tensor(

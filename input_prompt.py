@@ -1,34 +1,19 @@
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
-import threading
-import time
 
 class InputPublisher(Node):
     def __init__(self):
         super().__init__('input_publisher')
         self.publisher_ = self.create_publisher(String, '/input_prompt', 10)
         self.current_input = ""
-        self.running = True
-        self.publish_thread = threading.Thread(target=self.publish_loop)
-        self.publish_thread.start()
-
-    def publish_loop(self):
-        msg = String()
-        while self.running:
-            msg.data = self.current_input
-            self.publisher_.publish(msg)
-            time.sleep(0.2)  # 5Hz
 
     def set_input(self, new_input):
         self.current_input = new_input
+        self.publisher_.publish(String(data=new_input))
 
     def clear_input(self):
-        self.current_input = ""
-
-    def stop(self):
-        self.running = False
-        self.publish_thread.join()
+        self.set_input("")
 
 def main():
     rclpy.init()
@@ -55,7 +40,6 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        node.stop()
         node.destroy_node()
         rclpy.shutdown()
 

@@ -19,6 +19,7 @@ import threading
 import signal
 from enum import Enum
 from functools import partial
+from pathlib import Path as FilePath
 from typing_extensions import List
 import json
 
@@ -80,7 +81,8 @@ class MappingServer(Node):
     self.dataset: datasets.PosedRgbdDataset = \
       hydra.utils.instantiate(cfg.dataset)
 
-    self.path_publisher = self.create_publisher(Path, '/robot_1/global_plan', 10)
+    plan_topic = os.environ.get('RAVEN_GLOBAL_PLAN_TOPIC', '/robot_1/global_plan')
+    self.path_publisher = self.create_publisher(Path, plan_topic, 10)
     self.voxel_bbox_publisher = self.create_publisher(MarkerArray, '/filtered_voxel_bbox', 10)
 
     self.filtered_rays_publisher = self.create_publisher(MarkerArray, '/filtered_rays', 10)
@@ -185,6 +187,13 @@ class MappingServer(Node):
                               k, v in cmap_queries.items()}
         else:
           queries = [l.strip() for l in f.readlines()]
+          default_query_file = FilePath(__file__).resolve().parents[1] / "background.txt"
+          script_name = os.environ.get("ISAAC_SIM_SCRIPT_NAME") or "RetroNeighborhood_Launch.py"
+          scene = FilePath(script_name).name.lower().removesuffix("_launch.py")
+          if (FilePath(cfg.querying.query_file).resolve() == default_query_file
+              and scene not in {"retroneighborhood", "fireacademy"}
+              and "building" not in queries):
+            queries.append("building")
         self._background_objects = queries
         self.add_queries(queries)
 
@@ -318,6 +327,9 @@ class MappingServer(Node):
             compressed=self.cfg.querying.compressed)
           if self.vis is not None and r is not None:
             self.mapper.vis_query_result(r, vis_labels=v, **kwargs)
+            if (k == "text" and isinstance(self.vis, visualizers.Ros2Vis)
+                and "vox_sim" in r):
+              self.vis.log_voxel_similarity(r["vox_xyz"], r["vox_sim"], v)
 
         self._queries_updated = False
       with self._status_lock:
@@ -490,6 +502,8 @@ class MappingServer(Node):
   
   def target_object_callback(self, msg):
     targets = [t.strip().lower() for t in msg.data.split(",") if t.strip()]
+    if targets != self._target_objects:
+      self.mode_switch_trigger()
     #data_cleaned = msg.data.strip().lower()
     if not targets:
       self._target_objects = []

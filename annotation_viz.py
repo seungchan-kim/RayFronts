@@ -2,19 +2,22 @@ import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Point
 from nav_msgs.msg import Odometry
+from rclpy.parameter import Parameter
 from std_msgs.msg import ColorRGBA, String
 from visualization_msgs.msg import Marker, MarkerArray
 import json
 import os
 import re
-import math
 import colorsys
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 
 class AnnotationViz(Node):
     def __init__(self):
-        super().__init__('annotation_viz')
+        airsim = os.environ.get('RAVEN_SIMULATOR') == 'airsim'
+        time_parameters = [Parameter('use_sim_time', value=True)] if airsim else []
+        super().__init__('annotation_viz', parameter_overrides=time_parameters)
 
         script_name = os.environ.get('ISAAC_SIM_SCRIPT_NAME', '')
         env_name = re.sub(r'_Launch\.py$', '', script_name)
@@ -24,7 +27,17 @@ class AnnotationViz(Node):
         spawn_z = float(os.environ.get('DRONE_Z',  '0.07'))
 
         raw_path = f'rayfronts/annotations/{env_name}.json'
-        self.annotations = self._load_and_transform(raw_path, spawn_x, spawn_y, spawn_z)
+        # USD (x, y, z) becomes (x, -y, -z) in AirSim's NED coordinates.
+        # The ROS bridge then converts NED to ENU, giving (-y, x, z).
+        world_to_map = Rotation.from_euler('z', 90 if airsim else 0, degrees=True)
+        geometry_offset = (0.0, 0.0, 0.0)
+        if airsim:
+            # Older ConstructionSite packages removed the source root Y translation.
+            default_offset = '0,-9.036050489632727,0' if env_name == 'ConstructionSite' else '0,0,0'
+            geometry_offset = tuple(map(float, os.environ.get('RAVEN_ANNOTATION_OFFSET_XYZ', default_offset).split(',')))
+        self.annotations = self._load_and_transform(
+            raw_path, np.array((spawn_x, spawn_y, spawn_z)) - geometry_offset, world_to_map
+        )
 
 
         self.pub = self.create_publisher(MarkerArray, '/annotation_bboxes_all', 10)
@@ -45,7 +58,7 @@ class AnnotationViz(Node):
             f'annotations={len(self.annotations)}'
         )
 
-    def _load_and_transform(self, path, tx, ty, tz):
+    def _load_and_transform(self, path, spawn, world_to_map):
         if not os.path.exists(path):
             self.get_logger().error(f'Annotation file not found: {path}')
             return []
@@ -55,11 +68,17 @@ class AnnotationViz(Node):
 
         out = []
         for item in data:
-            cx, cy, cz = item['bbox_world']['center_xyz_m']
-            sx, sy, sz = item['bbox_world']['size_xyz_m']
-            orient = item['bbox_world'].get('orientation_deg', [0.0, 0.0, 0.0])
-            box_yaw = math.radians(orient[2])
-            out.append({'class': item['class'], 'center': [cx - tx, cy - ty, cz - tz], 'size': [sx, sy, sz], 'box_yaw': box_yaw})
+            bbox = item['bbox_world']
+            center = world_to_map.apply(np.asarray(bbox['center_xyz_m']) - spawn)
+            size = np.asarray(bbox['size_xyz_m'])
+            if 'quat_xyzw' in bbox:
+                orientation = Rotation.from_quat(bbox['quat_xyzw'])
+            else:
+                orientation = Rotation.from_euler('xyz', bbox.get('orientation_deg', [0, 0, 0]), degrees=True)
+            orientation = world_to_map * orientation
+            out.append({'class': item['class'], 'center': center, 'size': size,
+                        'quat_xyzw': orientation.as_quat(),
+                        'half_height': np.abs(orientation.as_matrix()[2]) @ size / 2})
         return out
 
     def _odom_callback(self, msg):
@@ -104,10 +123,11 @@ class AnnotationViz(Node):
             box.pose.position.x = float(cx)
             box.pose.position.y = float(cy)
             box.pose.position.z = float(cz)
-            box.pose.orientation.x = 0.0
-            box.pose.orientation.y = 0.0
-            box.pose.orientation.z = math.sin(ann['box_yaw'] / 2.0)
-            box.pose.orientation.w = math.cos(ann['box_yaw'] / 2.0)
+            qx, qy, qz, qw = map(float, ann['quat_xyzw'])
+            box.pose.orientation.x = qx
+            box.pose.orientation.y = qy
+            box.pose.orientation.z = qz
+            box.pose.orientation.w = qw
             box.scale.x = 0.05
             box.color = color
             hx, hy, hz = sx / 2.0, sy / 2.0, sz / 2.0
@@ -144,7 +164,7 @@ class AnnotationViz(Node):
             label.action = Marker.ADD
             label.pose.position.x = float(cx)
             label.pose.position.y = float(cy)
-            label.pose.position.z = float(cz) + float(sz) / 2.0 + 0.5
+            label.pose.position.z = float(cz + ann['half_height'] + 0.5)
             label.pose.orientation.w = 1.0
             label.scale.z = 0.8
             label.color = ColorRGBA(r=1.0, g=1.0, b=1.0, a=0.9)
@@ -164,7 +184,7 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

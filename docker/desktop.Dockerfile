@@ -30,6 +30,9 @@ RUN pip install \
   torchaudio \
   --index-url https://download.pytorch.org/whl/cu130
 
+RUN pip install --no-index --find-links https://data.pyg.org/whl/torch-2.9.0+cu130.html \
+  torch-scatter==2.1.2
+
 RUN pip install \
   protobuf \
   onnx \
@@ -37,7 +40,6 @@ RUN pip install \
   rerun-sdk==0.22.0 \
   einops \
   timm==0.9.16 \
-  torch-scatter==2.1.2 \
   ftfy \
   regex \
   nanobind \
@@ -57,7 +59,9 @@ RUN pip install \
 # But need to downgrade numpy as latest boost 1.86 not compatible with numpy 2
 RUN pip install "numpy<2"
 RUN wget https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.gz && \
-  tar xzvf boost_1_86_0.tar.gz && cd boost_1_86_0 && ./bootstrap.sh --prefix=/usr && ./b2 && ./b2 install
+  tar xzf boost_1_86_0.tar.gz && cd boost_1_86_0 && \
+  ./bootstrap.sh --prefix=/usr --with-libraries=iostreams && ./b2 -j4 install && \
+  cd .. && rm -rf boost_1_86_0 boost_1_86_0.tar.gz
 
 
 WORKDIR /workspace
@@ -66,14 +70,14 @@ rm -rf /var/lib/apt/lists/* && \
 git clone https://github.com/OasisArtisan/openvdb && mkdir openvdb/build
 
 WORKDIR /workspace/openvdb/build
-RUN apt-get install -y cmake libboost-iostreams-dev libtbb-dev libblosc-dev python3-dev python3-numpy python3-pip
+RUN apt-get update && apt-get install -y cmake libboost-iostreams-dev libtbb-dev libblosc-dev python3-dev python3-numpy python3-pip
 RUN pip3 install nanobind
-RUN cmake -DCMAKE_INSTALL_PREFIX=/usr/local -DOPENVDB_BUILD_NANOVDB=ON \
-  -DOPENVDB_BUILD_PYTHON_MODULE=ON -DOPENVDB_BUILD_PYTHON_UNITTESTS=ON \
+RUN cmake -DCMAKE_INSTALL_PREFIX=/usr/local -DOPENVDB_BUILD_BINARIES=OFF -DOPENVDB_CORE_STATIC=OFF -DUSE_EXPLICIT_INSTANTIATION=OFF \
+  -DOPENVDB_BUILD_PYTHON_MODULE=ON -DOPENVDB_BUILD_PYTHON_UNITTESTS=OFF \
   -DOPENVDB_PYTHON_WRAP_ALL_GRID_TYPES=ON -DUSE_NUMPY=ON \
   -Dnanobind_DIR=/usr/local/lib/python3.10/dist-packages/nanobind/cmake ..
 
-RUN make -j4
-RUN make install
+RUN make -j3
+RUN make install && ldconfig
 
 WORKDIR /

@@ -7,6 +7,7 @@ Typical usage:
   vis.step()
 """
 from functools import partial
+import re
 import threading
 from typing_extensions import override
 from typing import Tuple
@@ -188,6 +189,38 @@ class Ros2Vis(Mapping3DVisualizer):
     ros_pc = ros_utils.array_to_pointcloud2(
       ros_utils.merge_rgb_fields(pc_arr), frame_id="map")
     pub.publish(ros_pc)
+
+  def log_voxel_similarity(self, voxel_xyz, scores, labels):
+    """Publish numeric query scores in the same map frame as the RGB voxels."""
+    prefix = "msg_serv/voxels_sim"
+    combined = self._get_publisher(f"{prefix}/all", PointCloud2)
+    per_query = []
+    for index, label in enumerate(labels):
+      name = re.sub(r"[^a-zA-Z0-9_]+", "_", label).strip("_")
+      suffix = f"q{index}_{name}" if name else f"q{index}"
+      per_query.append(self._get_publisher(f"{prefix}/{suffix}", PointCloud2))
+
+    combined_requested = combined.get_subscription_count() > 0
+    requested = [pub.get_subscription_count() > 0 for pub in per_query]
+    if not combined_requested and not any(requested):
+      return
+
+    xyz = g3d.transform_points(
+      voxel_xyz.to(self.device), self._rdf2flu_transform).cpu().numpy()
+
+    def publish_scores(publisher, fields):
+      dtype = [(name, np.float32) for name in ("x", "y", "z", *fields)]
+      points = np.empty(len(xyz), dtype=dtype)
+      points["x"], points["y"], points["z"] = xyz.T
+      for name, values in fields.items():
+        points[name] = values.cpu().numpy()
+      publisher.publish(ros_utils.array_to_pointcloud2(points, frame_id="map"))
+
+    if combined_requested:
+      publish_scores(combined, {f"sim_{i}": score for i, score in enumerate(scores)})
+    for index, pub in enumerate(per_query):
+      if requested[index]:
+        publish_scores(pub, {"sim": scores[index]})
 
   @override
   def log_arrows(self, arr_origins, arr_dirs, arr_rgb = None, layer="arrows"):
