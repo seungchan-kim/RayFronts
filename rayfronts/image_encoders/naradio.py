@@ -172,7 +172,8 @@ class NARadioEncoder(LangSpatialGlobalImageEncoder):
                lang_model: str ="siglip",
                input_resolution: Tuple[int,int] = [512,512],
                gauss_std: float = 7.0,
-               return_radio_features: bool = True):
+               return_radio_features: bool = True,
+               use_input_conditioner: bool = False):
     """
 
     Args:
@@ -183,6 +184,7 @@ class NARadioEncoder(LangSpatialGlobalImageEncoder):
       input_resolution: Tuple of ints (height, width) of the input images.
         Needed to initialize the guassian attention window.
       gauss_std: Standard deviation of the gaussian kernel.
+      use_input_conditioner: Keep RADIO checkpoint normalization for RGB in [0, 1].
       return_radio_features: Whether to return radio features which are not
         language aligned or whether to project them to the language aligned
         space directly. If True, then the user can always later use the
@@ -201,7 +203,8 @@ class NARadioEncoder(LangSpatialGlobalImageEncoder):
                                 adaptor_names=[lang_model])
     self.model.eval()
     self.model = self.model.to(self.device)
-    self.model.make_preprocessor_external()
+    if not use_input_conditioner:
+      self.model.make_preprocessor_external()
     # Steal adaptors from RADIO so it does not auto compute adaptor output.
     # We want to control when that happens.
     self.lang_adaptor = self.model.adaptors[lang_model]

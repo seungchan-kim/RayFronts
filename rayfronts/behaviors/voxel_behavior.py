@@ -13,9 +13,13 @@ logger = logging.getLogger(__name__)
 
 
 class VoxelBehavior:
-    def __init__(self, get_clock):
+    def __init__(self, get_clock, threshold=0.98, min_cluster=30):
         self.get_clock = get_clock
         self.name = 'Voxel-based'
+        self.threshold = threshold
+        self.min_cluster = min_cluster
+        self.max_score = None
+        self.largest_cluster = 0
         self.target_voxel_clusters = {}
         self.target_objects = None
         self._locked_cluster = None
@@ -44,6 +48,8 @@ class VoxelBehavior:
         return bool(self.unvisited_clusters)
 
     def _detect_clusters(self, queries_labels, target_objects, queries_feats, mapper):
+        self.max_score = None
+        self.largest_cluster = 0
         if (not target_objects or not queries_labels or not queries_labels.get('text')
                 or not queries_feats or queries_feats.get('text') is None):
             return {}
@@ -58,7 +64,9 @@ class VoxelBehavior:
             vox_feat.unsqueeze(-1).unsqueeze(-1))
         scores = compute_cos_sim(queries_feats['text'], aligned.reshape(len(vox_feat), -1),
                                  softmax=True)
-        mask = (scores[:, label_indices] > 0.98).any(dim=1)
+        relevant = scores[:, label_indices]
+        self.max_score = relevant.max().item()
+        mask = (relevant > self.threshold).any(dim=1)
         filtered_vox = mapper.global_vox_xyz[mask].round(decimals=3)
         if filtered_vox.numel() == 0:
             return {}
@@ -75,7 +83,8 @@ class VoxelBehavior:
         clusters = {}
         for label in range(1, num_components + 1):
             points = coords[label_ids == label]
-            if len(points) < 30:
+            self.largest_cluster = max(self.largest_cluster, len(points))
+            if len(points) < self.min_cluster:
                 continue
             min_world = points.min(axis=0) * vox_size + origin
             max_world = (points.max(axis=0) + 1) * vox_size + origin
@@ -90,6 +99,22 @@ class VoxelBehavior:
             (idx, box) for idx, box in self.target_voxel_clusters.items()
             if not self.is_near_visited(box[:3], box[3:], self.visited_clusters)
         ]
+
+    @property
+    def locked_cluster(self):
+        return None if self._locked_cluster is None else self._locked_cluster.copy()
+
+    def visit_if_current(self, box):
+        """Credit the original goal only if its detection still exists at arrival."""
+        self._locked_cluster = None
+        if box is None or not any(
+                self.cuboid_distance(box[:3], box[3:], current[:3], current[3:]) == 0
+                for _, current in self.unvisited_clusters):
+            return
+        self.visited_clusters.append(box)
+        self._refresh_unvisited()
+        logger.info("Visited voxel cluster at %s, total visited: %d",
+                    box[:3], len(self.visited_clusters))
 
     def execute(self, mapper, point3d_dict, waypoint_locked, publisher_dict, subscriber_dict):
         self.visualize_voxel_cluster_bbox(publisher_dict['voxel_bbox'])
@@ -118,11 +143,7 @@ class VoxelBehavior:
         publisher_dict['path'].publish(path)
 
         if np.linalg.norm(cur_pose_np - target_waypoint2) < 3.0:
-            self.visited_clusters.append(self._locked_cluster)
-            logger.info("Visited voxel cluster at %s, total visited: %d",
-                        self._locked_cluster[:3], len(self.visited_clusters))
-            self._locked_cluster = None
-            self._refresh_unvisited()
+            self.visit_if_current(self._locked_cluster)
 
         return self._locked_cluster is not None, target_waypoint1, target_waypoint2
 

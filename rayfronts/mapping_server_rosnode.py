@@ -99,13 +99,9 @@ class MappingServer(Node):
     self.lvlm_sub = self.create_subscription(String, '/lvlm_output', self.lvlm_callback, 10)
     self.subscriber_dict = {}
 
-    self.behavior_manager = BehaviorManager(get_clock=self.get_clock, publisher_dict=self.publisher_dict, node=self)
-
-
-    self.waypoint_locked = False
-    self.target_waypoint = None
-    self.target_waypoint2 = None
-
+    self.behavior_manager = BehaviorManager(
+      get_clock=self.get_clock, publisher_dict=self.publisher_dict, node=self,
+      **cfg.get("navigation", {}))
     self.behavior_mode = 'Frontier-based' #Frontier-based, Ray-based
 
     self.prev_filtered_marker_ids = 0
@@ -289,8 +285,6 @@ class MappingServer(Node):
       self._queries_updated = False
   
   def delete_queries(self, previous_guiding_objects: List[str]):
-    print("self._queries_labels", self._queries_labels)
-    print("self._queries_feats", self._queries_feats['text'].shape)
 
     valid_guiding_objects = [guide_object for guide_object in previous_guiding_objects
                               if guide_object not in self._background_objects 
@@ -388,25 +382,14 @@ class MappingServer(Node):
       r = self.mapper.process_posed_rgbd(rgb_img, depth_img, pose_4x4, **kwargs)
       map_t1 = time.time()
 
-      #Behavior Manager selects behavior mode
-      self.behavior_manager.mode_select(queries_labels=self._queries_labels,
-                                        target_objects=self._target_objects,  
-                                        queries_feats=self._queries_feats, 
-                                        mapper=self.mapper, 
-                                        publisher_dict=self.publisher_dict, 
-                                        subscriber_dict=self.subscriber_dict)
-      
-      if self.behavior_mode != self.behavior_manager.behavior_mode:
-        self.mode_switch_trigger()
-      self.behavior_mode = self.behavior_manager.behavior_mode
+      with self._query_lock:
+        self.behavior_mode = self.behavior_manager.step(
+          cur_pose_np, self._queries_labels, self._target_objects, self._queries_feats,
+          self.mapper, self.publisher_dict, self.subscriber_dict)
+        print(self.behavior_manager.status(self.behavior_mode), flush=True)
+        self.mode_text_visualizer.modeTextVisualize(
+          cur_pose_np, self._target_objects, self.behavior_mode)
 
-      #RVIZ visualizer for /mode_text
-      self.mode_text_visualizer.modeTextVisualize(cur_pose_np, self._target_objects, self.behavior_mode)
-
-      point3d_dict = {'cur_pose': cur_pose_np, 'target1': self.target_waypoint, 'target2': self.target_waypoint2}
-
-      self.waypoint_locked, self.target_waypoint, self.target_waypoint2 = self.behavior_manager.behavior_execute(self.behavior_mode, self.mapper, point3d_dict, self.waypoint_locked, self.publisher_dict, self.subscriber_dict) 
-      
       if self.vis is not None:
         if i % self.cfg.vis.input_period == 0:
           self.mapper.vis_update(**r)
@@ -502,28 +485,16 @@ class MappingServer(Node):
   
   def target_object_callback(self, msg):
     targets = [t.strip().lower() for t in msg.data.split(",") if t.strip()]
-    if targets != self._target_objects:
-      self.mode_switch_trigger()
-    #data_cleaned = msg.data.strip().lower()
-    if not targets:
-      self._target_objects = []
-    else:
+    with self._query_lock:
+      if targets:
+        self.add_queries(targets)
       self._target_objects = targets
-    #if self._target_object is not None and self._target_object not in self._queries_labels['text']:
-    #  self.add_queries(self._target_object)
-    for target in self._target_objects:
-      if target not in self._queries_labels['text']:
-        self.add_queries(target)
-  
+
   def lvlm_callback(self, msg: String):
     self.get_logger().info(f"[MappingServerNode] LVLM says: {msg.data}")
-    self.behavior_manager.lvlm_guided_behavior.set_guiding_objects(msg.data)
+    with self._query_lock:
+      self.behavior_manager.lvlm_guided_behavior.set_guiding_objects(msg.data)
   
-  def mode_switch_trigger(self):
-    self.waypoint_locked = False
-    self.target_waypoint = None
-    self.target_waypoint2 = None
-
   def clear_filtered_rays(self):
     if self.prev_filtered_marker_ids > 0:
       clear_marker_array = MarkerArray()

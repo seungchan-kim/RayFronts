@@ -8,51 +8,31 @@ from visualization_msgs.msg import Marker, MarkerArray
 from geometry_msgs.msg import Point
 
 class RayBehavior:
-    def __init__(self, get_clock):
+    def __init__(self, get_clock, threshold=0.95):
         self.get_clock = get_clock
         self.name = 'Ray-based'
+        self.threshold = threshold
+        self.max_score = None
         self.prev_filtered_marker_ids = 0
 
     def condition_check(self, queries_labels, target_objects, queries_feats, mapper, publisher_dict, subscriber_dict):
-        if queries_labels is None:
+        self.max_score = None
+        if (not target_objects or not queries_labels or not queries_labels.get('text')
+                or not queries_feats or queries_feats.get('text') is None):
             return False
-
-        if queries_labels['text'] is None:
+        features = mapper.global_rays_feat
+        if features is None or not len(features) or mapper.global_rays_orig_angles is None:
             return False
-        
-        if len(target_objects) == 0:
-            return False
-        
-        if queries_labels is not None and queries_labels['text'] is not None and len(target_objects) > 0:
-            label_indices = [queries_labels['text'].index(target_object) for target_object in target_objects]
+        indices = [queries_labels['text'].index(target) for target in target_objects]
+        aligned = mapper.encoder.align_spatial_features_with_language(
+            features.unsqueeze(-1).unsqueeze(-1))
+        scores = compute_cos_sim(queries_feats['text'], aligned.reshape(len(features), -1),
+                                 softmax=True)[:, indices]
+        self.max_score = scores.max().item()
+        self.indices = (scores > self.threshold).any(dim=1).nonzero(as_tuple=True)[0]
+        self.ray_orig_angles = mapper.global_rays_orig_angles
+        return bool(self.indices.numel())
 
-            ray_feat = mapper.global_rays_feat
-            ray_orig_angles = mapper.global_rays_orig_angles  
-            if ray_feat is not None and ray_orig_angles is not None and ray_feat.shape[0] > 0:
-                ray_lang_aligned = mapper.encoder.align_spatial_features_with_language(ray_feat.unsqueeze(-1).unsqueeze(-1))
-                if ray_lang_aligned.ndim == 4:
-                    ray_lang_aligned = ray_lang_aligned.squeeze(-1).squeeze(-1)
-                if ray_lang_aligned.ndim == 2:
-                    ray_lang_aligned = ray_lang_aligned
-                if ray_lang_aligned.ndim == 1:
-                    ray_lang_aligned = ray_lang_aligned.unsqueeze(0)
-
-                if queries_feats is not None:
-                    ray_scores = compute_cos_sim(queries_feats['text'], ray_lang_aligned, softmax=True)
-                    threshold = 0.95
-
-                    relevant_scores = ray_scores[:,label_indices]
-                    mask = (relevant_scores > threshold).any(dim=1)
-                    indices = mask.nonzero(as_tuple=True)[0]
-                    #indices = (ray_scores[:,label_index] > threshold).nonzero(as_tuple=True)[0]
-                    
-                    if indices.numel() > 0:
-                        self.indices = indices
-                        self.ray_orig_angles = ray_orig_angles
-                        return True
-
-        return False
-    
     def execute(self, mapper, point3d_dict, waypoint_locked, publisher_dict, subscriber_dict):
         path_publisher = publisher_dict['path']
         cur_pose_np = point3d_dict['cur_pose']
@@ -69,7 +49,8 @@ class RayBehavior:
         xy_dirs = dir_world[:,:2]
 
         xy_dirs_np = xy_dirs.cpu().numpy()
-        xy_dirs_np_normed = xy_dirs_np / np.linalg.norm(xy_dirs_np, axis=1, keepdims=True)
+        lengths = np.linalg.norm(xy_dirs_np, axis=1, keepdims=True)
+        xy_dirs_np_normed = xy_dirs_np / np.maximum(lengths, 1e-8)
 
         #filter rays that are behind the robot XY
         cur_xy = cur_pose_np[:2]
@@ -83,6 +64,10 @@ class RayBehavior:
         valid_mask = dot > 0
 
         xy_dirs_np_normed = xy_dirs_np_normed[valid_mask]
+        # Group indices refer to the filtered arrays, not the original rays.
+        keep = torch.as_tensor(valid_mask, device=orig_world.device)
+        orig_world = orig_world[keep]
+        dir_world = dir_world[keep]
 
         angle_groups = []
 
@@ -127,10 +112,8 @@ class RayBehavior:
         #sort the angle group averages by the distance from the current pose of robot
         k = 5.0
         scored_groups = sorted(group_averages, key=lambda g: np.linalg.norm(g[0].cpu().numpy() - cur_pose_np) - k*g[2])
-        print("scored_groups", scored_groups)
 
         if not scored_groups:
-            print("No valid ray groups found (all below MIN_RAYS_PER_GROUP)")
             best_group = None
             return waypoint_locked, target_waypoint1, target_waypoint2
         else:

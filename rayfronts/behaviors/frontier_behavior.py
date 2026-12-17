@@ -34,6 +34,8 @@ class FrontierBehavior:
 
             #DBSCAN clustering for frontier-points
             frontiers_cpu = transformed_frontiers.detach().cpu().numpy()
+            if not len(frontiers_cpu):
+                return False, None, None
             clustering = DBSCAN(eps=2.7, min_samples=3).fit(frontiers_cpu)
             labels = clustering.labels_
             unique_labels = [l for l in set(labels) if l != -1]
@@ -46,6 +48,8 @@ class FrontierBehavior:
                 #only if the centroid's height is above 2m, append to the viewpoints
                 if centroid_torch[2] > 2.0:
                     viewpoints.append(centroid_torch)
+            if not viewpoints:
+                return False, None, None
             viewpoints = torch.stack(viewpoints)
 
             cent_msg = self.create_pointcloud2_msg(viewpoints)
@@ -80,7 +84,7 @@ class FrontierBehavior:
                 best_cent_np = best_cent.cpu().numpy()
                 target_waypoint = best_cent_np
                 dir = target_waypoint - cur_pose_np
-                dir = dir / np.linalg.norm(target_waypoint - cur_pose_np)
+                dir = dir / max(1e-8, np.linalg.norm(dir))
                 target_waypoint2 = target_waypoint + 2.0*dir
                 waypoint_locked = True
             

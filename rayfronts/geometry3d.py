@@ -991,7 +991,7 @@ def bin_rays(rays, vox_size, bin_size=30, feat=None,
   reduce = aggregation
   if aggregation == "weighted_mean":
     # Multiply features by their respective weights
-    feat[:, :-1] = feat[:, :-1] * feat[:, -1:]
+    feat = feat.clone()
     feat[:, :-1] = feat[:, :-1] * feat[:, -1:]
     reduce = "sum"
 
@@ -1000,7 +1000,8 @@ def bin_rays(rays, vox_size, bin_size=30, feat=None,
 
   if aggregation == "weighted_mean":
     # Divide features by total weight
-    feat[:, :-1] = feat[:, :-1] / feat[:, -1:]
+    total = binned_feat[:, -1:]
+    binned_feat[:, :-1] /= total.masked_fill(total == 0, 1)
 
   binned_rays = binned_rays.type(torch.float)
   binned_rays[:, :3] *= vox_size
@@ -1020,8 +1021,6 @@ def add_weighted_binned_rays(rays1, feat_weight1, rays2, feat_weight2, vox_size,
   Feature aggregation is done through multiplying features with their weights,
   summing then dividing by total weights.
 
-  Does some calculations in-place !
-
   Can accept non-binned rays instead of binned rays. Makes no assumption that
   the passed rays are discretized or unique.
 
@@ -1038,20 +1037,13 @@ def add_weighted_binned_rays(rays1, feat_weight1, rays2, feat_weight2, vox_size,
     rays: Mx5 float tensor.
     feat_weight: Mx(C+1) float tensor.
   """
-  # Multiply features by their respective weights
-  feat_weight1[:, :-1] = feat_weight1[:, :-1] * feat_weight1[:, -1:]
-  feat_weight2[:, :-1] = feat_weight2[:, :-1] * feat_weight2[:, -1:]
-
-  rays, feat_weight = bin_rays(
+  return bin_rays(
       torch.cat((rays1, rays2), dim=0),
       vox_size=vox_size,
       bin_size=bin_size,
       feat=torch.cat((feat_weight1, feat_weight2), dim=0),
-      aggregation="sum", return_counts=False
+      aggregation="weighted_mean"
   )
-  # Divide features by total weight
-  feat_weight[:, :-1] = feat_weight[:, :-1] / feat_weight[:, -1:]
-  return rays, feat_weight
 
 def intersect_voxels(xyz_vx1, xyz_vx2, vox_size):
   """Compute the set intersection between voxels

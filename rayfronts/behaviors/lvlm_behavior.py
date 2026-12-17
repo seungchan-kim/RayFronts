@@ -12,8 +12,6 @@ class LvlmBehavior:
         self.name = 'LVLM-guided'
         self.lvlm_trigger_pub = publisher_dict['lvlm_trigger']
         self.guiding_objects = []
-        self.last_request_time = None
-        self.request_interval = 20.0
         self.mapping_server_rosnode = mapping_server_rosnode
 
     def set_guiding_objects(self, objects_string: str):
@@ -33,58 +31,36 @@ class LvlmBehavior:
                 cleaned_objects.append(obj)
                 seen.add(obj)
         self.guiding_objects = cleaned_objects
-        print("self.guiding_objects", self.guiding_objects)
         print(f"[LvlmBehavior] Updated objects: {self.guiding_objects}")
 
 
     def condition_check(self, queries_labels, target_objects, queries_feats, mapper, publisher_dict, subscriber_dict):
-        self.mapping_server_rosnode.add_queries(self.guiding_objects)
-        objects_to_delete = [obj for i, obj in enumerate(self.mapping_server_rosnode._queries_labels['text']) if obj not in self.mapping_server_rosnode._target_objects and obj not in self.mapping_server_rosnode._background_objects and obj not in self.guiding_objects]
-        self.mapping_server_rosnode.delete_queries(objects_to_delete)
+        server = self.mapping_server_rosnode
+        server.add_queries(self.guiding_objects)
+        if not server._queries_labels or not server._queries_labels.get('text'):
+            return False
+        keep = set(target_objects) | set(server._background_objects) | set(self.guiding_objects)
+        server.delete_queries([obj for obj in server._queries_labels['text'] if obj not in keep])
 
-        if self.mapping_server_rosnode._queries_labels is None or self.mapping_server_rosnode._queries_labels['text'] is None:
-            return False
-        if self.mapping_server_rosnode._target_objects is None:
-            return False
-        
-        now = self.get_clock().now().nanoseconds/1e9
+        # InternVL throttles requests and clears this trigger after each response.
         self.lvlm_trigger_pub.publish(Bool(data=True))
-        if self.last_request_time is None or (now - self.last_request_time) > self.request_interval:
-            self.lvlm_trigger_pub.publish(Bool(data=True))
-            self.last_request_time = now
-            print("[LvlmBehavior] Requested LVLM guidance")
-        
         if not self.guiding_objects:
             return False
-        
-        if len(self.guiding_objects) >= 1:
-            print("queries_labels['text']", self.mapping_server_rosnode._queries_labels['text'])
-            print("self.guiding_objects", self.guiding_objects)
-            label_indices = [self.mapping_server_rosnode._queries_labels['text'].index(guiding_object) for guiding_object in self.guiding_objects]
-            print("indexes", label_indices)
-            ray_feat = mapper.global_rays_feat
-            ray_orig_angles = mapper.global_rays_orig_angles
-            if ray_feat is not None and ray_orig_angles is not None and ray_feat.shape[0] > 0:
-                ray_lang_aligned = mapper.encoder.align_spatial_features_with_language(ray_feat.unsqueeze(-1).unsqueeze(-1))
-                if ray_lang_aligned.ndim == 4:
-                    ray_lang_aligned = ray_lang_aligned.squeeze(-1).squeeze(-1)
-                if ray_lang_aligned.ndim == 2:
-                    ray_lang_aligned = ray_lang_aligned
-                if ray_lang_aligned.ndim == 1:
-                    ray_lang_aligned = ray_lang_aligned.unsqueeze(0)
-                
-                if queries_feats is not None:
-                    ray_scores = compute_cos_sim(queries_feats['text'], ray_lang_aligned, softmax=True)
-                    threshold = 0.9
-                    mask_any = (ray_scores[:, label_indices] > threshold).any(dim=1)
-                    indices = mask_any.nonzero(as_tuple=True)[0]
-                    if indices.numel() > 0:
-                        self.indices = indices
-                        self.ray_orig_angles = ray_orig_angles
-                        return True
-        
-        return False
 
+        # Query updates can replace both the label list and the feature tensor.
+        labels, features = server._queries_labels['text'], server._queries_feats
+        rays = mapper.global_rays_feat
+        if (not features or features.get('text') is None or rays is None
+                or not len(rays) or mapper.global_rays_orig_angles is None):
+            return False
+        indices = [labels.index(obj) for obj in self.guiding_objects]
+        aligned = mapper.encoder.align_spatial_features_with_language(
+            rays.unsqueeze(-1).unsqueeze(-1))
+        scores = compute_cos_sim(features['text'], aligned.reshape(len(rays), -1),
+                                 softmax=True)
+        self.indices = (scores[:, indices] > 0.9).any(dim=1).nonzero(as_tuple=True)[0]
+        self.ray_orig_angles = mapper.global_rays_orig_angles
+        return bool(self.indices.numel())
 
     def execute(self, mapper, point3d_dict, waypoint_locked, publisher_dict, subscriber_dict):
         path_publisher = publisher_dict['path']
@@ -106,6 +82,8 @@ class LvlmBehavior:
         path = Path()
         path.header.stamp = self.get_clock().now().to_msg()
         path.header.frame_id = "map"
+        if np.linalg.norm(direction) < 1e-8:
+            return False, None, None
         unit_dir = direction / np.linalg.norm(direction)
         target = origin + unit_dir * magnitude
 
