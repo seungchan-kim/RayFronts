@@ -1,13 +1,16 @@
-from visualization_msgs.msg import Marker, MarkerArray
-from std_msgs.msg import ColorRGBA
+import logging
+
 import numpy as np
-import torch
-import time
 import scipy.ndimage
-from rayfronts.utils import compute_cos_sim
-from nav_msgs.msg import Path
 from geometry_msgs.msg import PoseStamped
-import random
+from nav_msgs.msg import Path
+from std_msgs.msg import ColorRGBA
+from visualization_msgs.msg import Marker, MarkerArray
+
+from rayfronts.utils import compute_cos_sim
+
+logger = logging.getLogger(__name__)
+
 
 class VoxelBehavior:
     def __init__(self, get_clock):
@@ -15,195 +18,133 @@ class VoxelBehavior:
         self.name = 'Voxel-based'
         self.target_voxel_clusters = {}
         self.target_objects = None
+        self._locked_cluster = None
         self.visited_clusters = []
         self.unvisited_clusters = []
         self.prev_voxel_cluster_ids = 0
 
     def condition_check(self, queries_labels, target_objects, queries_feats, mapper, publisher_dict, subscriber_dict):
-        if queries_labels is None:
-            return False
-        
-        if queries_labels['text'] is None:
-            return False
-        
-        if len(target_objects)==0:
-            return False
-        
-        if queries_labels is not None and queries_labels['text'] is not None and len(target_objects) > 0:
-            label_indices = [queries_labels['text'].index(target_object) for target_object in target_objects]
-            vox_xyz = mapper.global_vox_xyz
-            vox_feat = mapper.global_vox_feat
+        # Component IDs are local to one labeling pass. Always replace the full
+        # candidate set, even when the current query produces no detections.
+        targets = frozenset(target_objects or ())
+        if targets != self.target_objects:
+            self._locked_cluster = None
+            self.target_objects = targets
+        self.target_voxel_clusters = self._detect_clusters(
+            queries_labels, target_objects, queries_feats, mapper)
+        self._refresh_unvisited()
 
-            self.target_objects = target_objects
+        # Keep the original box attached to the waypoint while it still
+        # overlaps a current detection, regardless of IDs or distance ranking.
+        if self._locked_cluster is not None:
+            locked = self._locked_cluster
+            if not any(self.cuboid_distance(locked[:3], locked[3:], box[:3], box[3:]) == 0
+                       for _, box in self.unvisited_clusters):
+                self._locked_cluster = None
+        return bool(self.unvisited_clusters)
 
-            if vox_feat is not None and vox_feat.shape[0] > 0:
-                vox_lang_aligned = mapper.encoder.align_spatial_features_with_language(vox_feat.unsqueeze(-1).unsqueeze(-1))
-                if vox_lang_aligned.ndim == 4:
-                    vox_lang_aligned = vox_lang_aligned.squeeze(-1).squeeze(-1)
-                if vox_lang_aligned.ndim == 2:
-                    vox_lang_aligned = vox_lang_aligned
-                if vox_lang_aligned.ndim == 1:
-                    vox_lang_aligned = vox_lang_aligned.unsqueeze(0)
-                
-                if queries_feats is not None:
-                    vox_scores = compute_cos_sim(queries_feats['text'], vox_lang_aligned, softmax=True)
-                    print("vox_scores", torch.round(vox_scores*1000)/1000)
-                    threshold = 0.98
+    def _detect_clusters(self, queries_labels, target_objects, queries_feats, mapper):
+        if (not target_objects or not queries_labels or not queries_labels.get('text')
+                or not queries_feats or queries_feats.get('text') is None):
+            return {}
 
-                    relevant_scores = vox_scores[:, label_indices]
-                    mask = (relevant_scores > threshold).any(dim=1)
-                    indices = mask.nonzero(as_tuple=True)[0]
-                    #indices = (vox_scores[:,label_index] > threshold).nonzero(as_tuple=True)[0]
+        vox_feat = mapper.global_vox_feat
+        if vox_feat is None or vox_feat.shape[0] == 0:
+            return {}
 
-                    filtered_vox = vox_xyz[indices]
-                    filtered_vox = filtered_vox.round(decimals=3)
-                    vox_size=0.5
-                    if filtered_vox.numel() > 0:
-                        ccl_st = time.time()
-                        min_coords = filtered_vox.min(dim=0)[0]
-                        norm_coords = ((filtered_vox - min_coords)/vox_size).long()
-                        max_coords = norm_coords.max(dim=0)[0] + 1
-                        occupancy = np.zeros(tuple(max_coords.tolist()), dtype=np.uint8)
-                        for x,y,z in norm_coords:
-                            occupancy[x,y,z] = 1
-                        structure = np.ones((3,3,3),dtype=np.uint8)
-                        labeled, num_components = scipy.ndimage.label(occupancy,structure=structure)
-                        ccl_ed = time.time()
-                        print("time for ccl: ", ccl_ed - ccl_st, " sec")
-                        label_ids = torch.tensor([labeled[x,y,z] for x,y,z in norm_coords])
-                        norm_np = norm_coords.cpu().numpy()
-                        vox_cluster_count = 0
-                        for label_val in range(1, num_components+1):
-                            idx = (label_ids == label_val).nonzero(as_tuple=True)[0]
-                            if len(idx) < 30:
-                                continue
-                            coords = norm_np[idx]
-                            min_voxel = coords.min(axis=0)
-                            max_voxel = coords.max(axis=0)
-                            min_world = min_voxel * vox_size + min_coords.cpu().numpy()
-                            max_world = (max_voxel+1) * vox_size + min_coords.cpu().numpy()
-                            center = (min_world + max_world) / 2
-                            size = max_world - min_world
-                            cx = center[2]
-                            cy = -center[0]
-                            cz = -center[1]
-                            sx = size[2]
-                            sy = size[0]
-                            sz = size[1]
-                            self.target_voxel_clusters[vox_cluster_count] = [cx,cy,cz,sx,sy,sz]
-                            vox_cluster_count += 1
-                        
-                        all_clusters = self.target_voxel_clusters.items()
-                        print("all_clusters: ", all_clusters)
+        labels = queries_labels['text']
+        label_indices = [labels.index(target) for target in target_objects]
+        aligned = mapper.encoder.align_spatial_features_with_language(
+            vox_feat.unsqueeze(-1).unsqueeze(-1))
+        scores = compute_cos_sim(queries_feats['text'], aligned.reshape(len(vox_feat), -1),
+                                 softmax=True)
+        mask = (scores[:, label_indices] > 0.98).any(dim=1)
+        filtered_vox = mapper.global_vox_xyz[mask].round(decimals=3)
+        if filtered_vox.numel() == 0:
+            return {}
 
-                        print("self.visited_clusters: ", self.visited_clusters)
+        vox_size = mapper.vox_size
+        min_coords = filtered_vox.min(dim=0).values
+        coords = ((filtered_vox - min_coords) / vox_size).round().long().cpu().numpy()
+        origin = min_coords.cpu().numpy()
+        occupancy = np.zeros(coords.max(axis=0) + 1, dtype=np.uint8)
+        occupancy[tuple(coords.T)] = 1
+        labeled, num_components = scipy.ndimage.label(
+            occupancy, structure=np.ones((3, 3, 3), dtype=np.uint8))
+        label_ids = labeled[tuple(coords.T)]
+        clusters = {}
+        for label in range(1, num_components + 1):
+            points = coords[label_ids == label]
+            if len(points) < 30:
+                continue
+            min_world = points.min(axis=0) * vox_size + origin
+            max_world = (points.max(axis=0) + 1) * vox_size + origin
+            x, y, z = (min_world + max_world) / 2
+            sx, sy, sz = max_world - min_world
+            # Convert mapper coordinates (right, down, forward) to the map frame.
+            clusters[len(clusters)] = np.array([z, -x, -y, sz, sx, sy])
+        return clusters
 
-                        self.unvisited_clusters = [(idx, cluster) for idx, cluster in all_clusters if not self.is_near_visited(np.array(cluster[:3]), np.array(cluster[3:6]), self.visited_clusters)]
-                        print("self.unvisited_clusters: ", self.unvisited_clusters)
-
-
-                        if len(self.unvisited_clusters) > 0:
-                            return True                       
-                        #if vox_cluster_count > 0:
-                        #    return True                
-        return False
+    def _refresh_unvisited(self):
+        self.unvisited_clusters = [
+            (idx, box) for idx, box in self.target_voxel_clusters.items()
+            if not self.is_near_visited(box[:3], box[3:], self.visited_clusters)
+        ]
 
     def execute(self, mapper, point3d_dict, waypoint_locked, publisher_dict, subscriber_dict):
-        voxel_bbox_publisher = publisher_dict['voxel_bbox']
-        self.visualize_voxel_cluster_bbox(voxel_bbox_publisher)
+        self.visualize_voxel_cluster_bbox(publisher_dict['voxel_bbox'])
+        if not self.unvisited_clusters:
+            self._locked_cluster = None
+            return False, None, None
 
         cur_pose_np = point3d_dict['cur_pose']
-        target_waypoint1 = point3d_dict['target1']
         target_waypoint2 = point3d_dict['target2']
-        path_publisher = publisher_dict['path']
+        if not waypoint_locked or self._locked_cluster is None or target_waypoint2 is None:
+            _, cluster = min(self.unvisited_clusters,
+                             key=lambda item: np.linalg.norm(cur_pose_np - item[1][:3]))
+            self._locked_cluster = cluster.copy()
+            target_waypoint2 = self._approach_waypoint(cluster, cur_pose_np)
 
-        all_clusters = self.target_voxel_clusters.items()
-        print("execute:")
-        print("all_clusters: ", all_clusters)
-
-        self.unvisited_clusters = [(idx, cluster) for idx, cluster in all_clusters 
-                              if not self.is_near_visited(np.array(cluster[:3]), np.array(cluster[3:6]), self.visited_clusters)]
-        print("self.unvisited_clusters: ", self.unvisited_clusters)
-        sorted_voxel_clusters_by_dist = sorted(self.unvisited_clusters,
-                                               key=lambda item: np.linalg.norm(cur_pose_np - np.array(item[1][:3])))
-        print("sorted_voxel_clusteres_by_dist: ", sorted_voxel_clusters_by_dist)
-
+        target_waypoint1 = 0.2 * cur_pose_np + 0.8 * target_waypoint2
         path = Path()
         path.header.stamp = self.get_clock().now().to_msg()
         path.header.frame_id = 'map'
+        for waypoint in (target_waypoint1, target_waypoint2):
+            pose = PoseStamped()
+            pose.header = path.header
+            pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = map(float, waypoint)
+            pose.pose.orientation.w = 1.0
+            path.poses.append(pose)
+        publisher_dict['path'].publish(path)
 
-        for i, (idx, cluster) in enumerate(sorted_voxel_clusters_by_dist):
-            center = np.array(cluster[:3])
-            sizes = np.array(cluster[3:])
-            half_sizes = sizes / 2.0
-            dir = center - cur_pose_np
-            dir_norm = dir / np.linalg.norm(dir)
-            
-            ray_origin_local = cur_pose_np - center
-
-            tmin, tmax = -np.inf, np.inf
-            for axis in range(3):
-                if dir_norm[axis] != 0:
-                    t1 = (-half_sizes[axis] - ray_origin_local[axis]) / dir_norm[axis]
-                    t2 = ( half_sizes[axis] - ray_origin_local[axis]) / dir_norm[axis]
-                    tmin = max(tmin, min(t1,t2))
-                    tmax = min(tmax, max(t1,t2))
-                else:
-                    if abs(ray_origin_local[axis]) > half_sizes[axis]:
-                        continue
-            if tmax < max(tmin, 0):
-                continue
-            t_hit = tmin if tmin > 0 else tmax
-            surface_point = cur_pose_np + dir_norm * t_hit
-            offset = 1.0
-            adjacent_np = surface_point - dir_norm * offset
-
-            if i == 0:
-                if not waypoint_locked:
-                    target_waypoint2 = adjacent_np
-                    waypoint_locked = True
-                final_adj_pose_np = target_waypoint2
-                
-                alpha = 0.8
-                final_mid_pose_np = cur_pose_np * (1-alpha) + final_adj_pose_np * alpha
-                
-                target_waypoint1 = final_mid_pose_np
-                    
-                mid_pose = PoseStamped()
-                mid_pose.header.stamp = self.get_clock().now().to_msg()
-                mid_pose.header.frame_id = 'map'
-                mid_pose.pose.position.x = float(final_mid_pose_np[0])
-                mid_pose.pose.position.y = float(final_mid_pose_np[1])
-                mid_pose.pose.position.z = float(final_mid_pose_np[2])
-                mid_pose.pose.orientation.w = 1.0
-                path.poses.append(mid_pose)
-
-                adj_pose = PoseStamped()
-                adj_pose.header.stamp = self.get_clock().now().to_msg()
-                adj_pose.header.frame_id = 'map'
-                adj_pose.pose.position.x = float(final_adj_pose_np[0])
-                adj_pose.pose.position.y = float(final_adj_pose_np[1])
-                adj_pose.pose.position.z = float(final_adj_pose_np[2])
-                adj_pose.pose.orientation.w = 1.0
-                path.poses.append(adj_pose)
-
-        path_publisher.publish(path)
-
-        print("cur_pose_np - target_waypoint2 distance: ", np.linalg.norm(cur_pose_np - target_waypoint2))
-        
         if np.linalg.norm(cur_pose_np - target_waypoint2) < 3.0:
-            if sorted_voxel_clusters_by_dist:
-                current_close_cluster = np.array(sorted_voxel_clusters_by_dist[0][1])
-                self.visited_clusters.append(current_close_cluster)
-            waypoint_locked = False
-        
-        return waypoint_locked, target_waypoint1, target_waypoint2
+            self.visited_clusters.append(self._locked_cluster)
+            logger.info("Visited voxel cluster at %s, total visited: %d",
+                        self._locked_cluster[:3], len(self.visited_clusters))
+            self._locked_cluster = None
+            self._refresh_unvisited()
+
+        return self._locked_cluster is not None, target_waypoint1, target_waypoint2
+
+    @staticmethod
+    def _approach_waypoint(cluster, position):
+        """Stop one meter before the box along the ray toward its center."""
+        center = cluster[:3]
+        half_sizes = cluster[3:] / 2.0
+        direction = center - position
+        distance = np.linalg.norm(direction)
+        if distance == 0:
+            return position.copy()
+
+        # Intersect the center ray with the near face (exit face if inside).
+        scale = np.max(np.abs(direction) / half_sizes)
+        surface = center - direction / scale if scale > 1 else center + direction / scale
+        return surface - direction / distance
 
     def visualize_voxel_cluster_bbox(self, voxel_bbox_publisher):
         self.clear_voxel_clusters(voxel_bbox_publisher)
         marker_array = MarkerArray()
         now = self.get_clock().now().to_msg()
-        #for cluster_id, center_size_list in self.target_voxel_clusters[target_object].items():
         j = 0
         for cluster_id, center_size_list in self.unvisited_clusters:
             cx = center_size_list[0]
@@ -212,7 +153,6 @@ class VoxelBehavior:
             sx = center_size_list[3]
             sy = center_size_list[4]
             sz = center_size_list[5]
-            print("cx,cy,cz,sx,sy,sz", cx,cy,cz,sx,sy,sz)
             marker = Marker()
             marker.header.frame_id = 'map'
             marker.header.stamp = now
